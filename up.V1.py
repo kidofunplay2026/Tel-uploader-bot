@@ -65,9 +65,13 @@ def get_next_sequence_value(sequence_name: str) -> int:
 
 
 def get_file_extension_and_mime(message) -> tuple[str, str]:
-    """ফাইল বা ভিডিও থেকে সঠিক এক্সটেনশন এবং Content-Type বের করে।"""
+    """ফাইল, ছবি বা ভিডিও থেকে সঠিক এক্সটেনশন এবং Content-Type বের করে।"""
     ext = ""
     mime_type = ""
+
+    # সরাসরি পাঠানো Photo হলে
+    if getattr(message, "photo", None):
+        return ".jpg", "image/jpeg"
 
     doc = getattr(message.media, "document", None)
     if doc:
@@ -83,7 +87,15 @@ def get_file_extension_and_mime(message) -> tuple[str, str]:
     # এক্সটেনশন না পাওয়া গেলে mime_type থেকে নির্ধারণ
     if not ext and mime_type:
         m = mime_type.lower()
-        if "matroska" in m or "x-matroska" in m:
+        if "jpeg" in m or "jpg" in m:
+            ext = ".jpg"
+        elif "png" in m:
+            ext = ".png"
+        elif "webp" in m:
+            ext = ".webp"
+        elif "gif" in m:
+            ext = ".gif"
+        elif "matroska" in m or "x-matroska" in m:
             ext = ".mkv"
         elif "mp4" in m:
             ext = ".mp4"
@@ -99,7 +111,15 @@ def get_file_extension_and_mime(message) -> tuple[str, str]:
         ext = ".mp4"
 
     ext_lower = ext.lower()
-    if ext_lower == ".mkv":
+    if ext_lower in (".jpg", ".jpeg"):
+        content_type = "image/jpeg"
+    elif ext_lower == ".png":
+        content_type = "image/png"
+    elif ext_lower == ".webp":
+        content_type = "image/webp"
+    elif ext_lower == ".gif":
+        content_type = "image/gif"
+    elif ext_lower == ".mkv":
         content_type = "video/x-matroska"
     elif ext_lower == ".webm":
         content_type = "video/webm"
@@ -108,7 +128,7 @@ def get_file_extension_and_mime(message) -> tuple[str, str]:
     elif ext_lower == ".avi":
         content_type = "video/x-msvideo"
     else:
-        content_type = mime_type if mime_type.startswith("video/") else "video/mp4"
+        content_type = mime_type if mime_type else "video/mp4"
 
     return ext, content_type
 
