@@ -204,14 +204,17 @@ async def process_upload_task(original_msg, storage_key: str, storage_name: str,
             }
             r2_client.upload_file(local_path, R2_BUCKET_NAME, unique_filename, ExtraArgs=extra_args)
             file_url_link = f"{R2_PUBLIC_DOMAIN.rstrip('/')}/{unique_filename}"
+            download_url_link = f"{file_url_link}?download=1"
         else:
             bucket = b2_api.get_bucket_by_name(B2_BUCKET_NAME)
             bucket.upload_local_file(
                 local_file=local_path,
                 file_name=unique_filename,
-                content_type=content_type
+                content_type=content_type,
+                file_infos={'b2-content-disposition': f'attachment; filename="{unique_filename}"'}
             )
             file_url_link = f"https://stream.relexmovizone.online/file/{B2_BUCKET_NAME}/{unique_filename}"
+            download_url_link = b2_api.get_download_url_for_file_name(B2_BUCKET_NAME, unique_filename)
 
         files_collection.insert_one({
             '_id': global_file_id,
@@ -219,13 +222,14 @@ async def process_upload_task(original_msg, storage_key: str, storage_name: str,
             'content_type': content_type,
             'storage_type': storage_name,
             'file_url': file_url_link,
+            'download_url': download_url_link,
             'created_at': datetime.now(timezone.utc)
         })
 
         await bot.edit_message(
             chat_id,
             message_id,
-            f"✅ **Uploaded to {storage_name}!**\n\n🆔 **ID:** `{global_file_id}`\n🔗 **Link:**\n`{file_url_link}`"
+            f"✅ **Uploaded to {storage_name}!**\n\n🆔 **ID:** `{global_file_id}`\n🔗 **Link:**\n`{file_url_link}`\n\n⬇️ **Download Link:**\n`{download_url_link}`"
         )
     except Exception as e:
         print(f"Error: {e}")
