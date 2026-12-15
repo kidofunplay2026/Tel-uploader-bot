@@ -73,7 +73,6 @@ def get_file_extension_and_mime(message) -> tuple[str, str]:
     ext = ""
     mime_type = ""
 
-    # সরাসরি পাঠানো Photo হলে
     if getattr(message, "photo", None):
         return ".jpg", "image/jpeg"
 
@@ -88,7 +87,6 @@ def get_file_extension_and_mime(message) -> tuple[str, str]:
                         ext = detected_ext
                         break
 
-    # এক্সটেনশন না পাওয়া গেলে mime_type থেকে নির্ধারণ
     if not ext and mime_type:
         m = mime_type.lower()
         if "jpeg" in m or "jpg" in m:
@@ -110,7 +108,6 @@ def get_file_extension_and_mime(message) -> tuple[str, str]:
         elif "x-msvideo" in m or "avi" in m:
             ext = ".avi"
 
-    # শেষ ফলব্যাক হিসেবে .mp4
     if not ext:
         ext = ".mp4"
 
@@ -139,7 +136,7 @@ def get_file_extension_and_mime(message) -> tuple[str, str]:
 
 @bot.on(events.NewMessage(pattern='/start'))
 async def start_handler(event):
-    await event.respond("Welcome! Forward any large movie/video here to upload to Cloudflare R2 or Backblaze B2.")
+    await event.respond("Welcome! Forward any video or photo here to choose Cloudflare R2 or Backblaze B2.")
 
 
 @bot.on(events.NewMessage(incoming=True))
@@ -174,7 +171,7 @@ async def callback_handler(event):
 
     original_msg = await bot.get_messages(event.chat_id, ids=int(msg_id_str))
     if not original_msg or not original_msg.media:
-        await event.answer("মূল ফাইল পাওয়া যায়নি! আবার ভিডিও ফরোয়ার্ড করুন।", alert=True)
+        await event.answer("মূল ফাইল পাওয়া যায়নি! আবার ফাইল পাঠান।", alert=True)
         return
 
     storage_name = "Cloudflare R2" if storage_key == "r2" else "Backblaze B2"
@@ -196,7 +193,6 @@ async def process_upload_task(original_msg, storage_key: str, storage_name: str,
         unique_filename = f"movie_{global_file_id}{file_extension}"
         local_path = f"temp_{unique_filename}"
 
-        # চংক আকারে টেলিগ্রাম থেকে ফাইল ডাউনলোড
         with open(local_path, 'wb') as f:
             async for chunk in bot.iter_download(original_msg.media, chunk_size=256 * 1024):
                 f.write(chunk)
@@ -399,26 +395,6 @@ def _delete_media_from_r2_and_b2(item_obj):
         print(f"[WebMod] B2 delete error ({storage_key}): {e}")
 
 
-def _build_web_mod_buttons(doc_id, data):
-    buttons = []
-    for p in data.get("parts") or []:
-        pid = str(p.get("partId") or f"part_{p.get('partNumber', 1)}")[:20]
-        label = str(p.get("title") or f"Part {p.get('partNumber', 1)}")[:20]
-        buttons.append([
-            Button.inline(f"✅ {label}", f"wmod:app:{doc_id[:16]}:{pid}".encode("utf-8")),
-            Button.inline(f"❌ Del {label}", f"wmod:rjp:{doc_id[:16]}:{pid}".encode("utf-8")),
-        ])
-
-    for pic in data.get("photos") or []:
-        pic_id = str(pic.get("picId") or f"pic_{pic.get('picNumber', 1)}")[:20]
-        label = f"Pic {pic.get('picNumber', 1)}"
-        buttons.append([
-            Button.inline(f"✅ {label}", f"wmod:api:{doc_id[:16]}:{pic_id}".encode("utf-8")),
-            Button.inline(f"❌ Del {label}", f"wmod:rji:{doc_id[:16]}:{pic_id}".encode("utf-8")),
-        ])
-    return buttons
-
-
 def _find_pending_by_prefix(short_id):
     for full_id, d in _list_web_pending_docs():
         if full_id == short_id or full_id.startswith(short_id):
@@ -431,25 +407,49 @@ async def _send_pending_to_channel(doc_id, data):
     creator = data.get("uploaderName", "Creator")
     category = data.get("category", "General")
     tags = ", ".join(data.get("tags") or []) or "-"
-    parts_cnt = len(data.get("parts") or [])
-    pics_cnt = len(data.get("photos") or [])
+    short_doc = str(doc_id)[:16]
 
-    lines = [
-        "🌐 **Website Upload Pending**",
-        f"• **Title:** {title}",
-        f"• **Creator:** {creator}",
-        f"• **Category:** {category} | **Tags:** {tags}",
-        f"• **Parts:** {parts_cnt} | **Pics:** {pics_cnt}",
-    ]
-    for p in data.get("parts") or []:
-        if p.get("videoUrl"):
-            lines.append(f"🎬 {p.get('title')}: `{p.get('videoUrl')}`")
-    for pic in data.get("photos") or []:
-        if pic.get("url"):
-            lines.append(f"🖼️ Pic {pic.get('picNumber', 1)} ({pic.get('aspectRatio', 'auto')}): `{pic.get('url')}`")
+    header_text = (
+        f"🌐 **Website Upload Pending**\n"
+        f"• **Title:** {title}\n"
+        f"• **Creator:** {creator}\n"
+        f"• **Category:** {category} | **Tags:** {tags}"
+    )
+    await bot.send_message(WEB_MOD_CHANNEL_ID, header_text)
 
-    btns = _build_web_mod_buttons(doc_id, data)
-    await bot.send_message(WEB_MOD_CHANNEL_ID, "\n".join(lines), buttons=btns if btns else None)
+    for idx, p in enumerate(data.get("parts") or []):
+        v_url = p.get("videoUrl")
+        if not v_url:
+            continue
+        pid = str(p.get("partId") or f"part_{p.get('partNumber', idx + 1)}")[:20]
+        p_title = str(p.get("title") or f"Part {p.get('partNumber', idx + 1)}")
+        btns = [[
+            Button.inline("✅ Accept Live", f"wmod:app:{short_doc}:{pid}".encode("utf-8")),
+            Button.inline("❌ Delete", f"wmod:rjp:{short_doc}:{pid}".encode("utf-8")),
+        ]]
+        caption = f"🎬 **{p_title}** ({title})"
+        try:
+            await bot.send_file(WEB_MOD_CHANNEL_ID, v_url, caption=caption, buttons=btns)
+        except Exception as e:
+            print(f"[WebMod] send_file video error: {e}")
+            await bot.send_message(WEB_MOD_CHANNEL_ID, f"{caption}\n`{v_url}`", buttons=btns)
+
+    for idx, pic in enumerate(data.get("photos") or []):
+        pic_url = pic.get("url")
+        if not pic_url:
+            continue
+        pic_id = str(pic.get("picId") or f"pic_{pic.get('picNumber', idx + 1)}")[:20]
+        pic_label = f"Pic {pic.get('picNumber', idx + 1)}"
+        btns = [[
+            Button.inline("✅ Accept Live", f"wmod:api:{short_doc}:{pic_id}".encode("utf-8")),
+            Button.inline("❌ Delete", f"wmod:rji:{short_doc}:{pic_id}".encode("utf-8")),
+        ]]
+        caption = f"🖼️ **{pic_label}** ({title})"
+        try:
+            await bot.send_file(WEB_MOD_CHANNEL_ID, pic_url, caption=caption, buttons=btns)
+        except Exception as e:
+            print(f"[WebMod] send_file photo error: {e}")
+            await bot.send_message(WEB_MOD_CHANNEL_ID, f"{caption}\n`{pic_url}`", buttons=btns)
 
 
 @bot.on(events.CallbackQuery(pattern=b"^wmod:"))
@@ -463,7 +463,7 @@ async def web_moderation_callback_handler(event):
     _, action, short_doc_id, short_item_id = parts_cb
     doc_id, data = await asyncio.to_thread(_find_pending_by_prefix, short_doc_id)
     if not doc_id or not data:
-        await event.answer("এই আপলোডটি আগেই শেষ হয়েছে বা পাওয়া যায়নি।", alert=True)
+        await event.answer("এই আইটেমটি আগেই প্রসেস হয়েছে বা পাওয়া যায়নি।", alert=True)
         return
 
     creator_uid = str(data.get("uploaderUid") or data.get("uploaderEmail") or "official_creator").strip()
@@ -486,7 +486,7 @@ async def web_moderation_callback_handler(event):
         if action == "rjp":
             await asyncio.to_thread(_delete_media_from_r2_and_b2, target)
             await asyncio.to_thread(_patch_web_pending_doc, doc_id, {"parts": vid_parts})
-            feedback = f"❌ {target.get('title')} ডিলিট হয়েছে (R2/B2 থেকে রিমুভড)"
+            feedback = f"❌ {target.get('title')} ডিলিট হয়েছে!"
         else:
             await asyncio.to_thread(_publish_live_video_item, {
                 "title": target.get("title") or data.get("title", "Untitled"),
@@ -514,7 +514,7 @@ async def web_moderation_callback_handler(event):
             })
             await asyncio.to_thread(_increment_web_creator_stat, creator_uid, "totalVideos", creator_name, creator_photo)
             await asyncio.to_thread(_patch_web_pending_doc, doc_id, {"parts": vid_parts})
-            feedback = f"✅ {target.get('title')} Approve হয়ে লাইভ হয়েছে!"
+            feedback = f"✅ {target.get('title')} ওয়েবসাইটে লাইভ হয়েছে!"
 
     elif action in ("api", "rji"):
         target = next(
@@ -530,7 +530,7 @@ async def web_moderation_callback_handler(event):
         if action == "rji":
             await asyncio.to_thread(_delete_media_from_r2_and_b2, target)
             await asyncio.to_thread(_patch_web_pending_doc, doc_id, {"photos": pic_items})
-            feedback = f"❌ {target.get('title')} ডিলিট হয়েছে (R2/B2 থেকে রিমুভড)"
+            feedback = f"❌ {target.get('title') or 'Pic'} ডিলিট হয়েছে!"
         else:
             await asyncio.to_thread(_publish_live_video_item, {
                 "title": target.get("title") or data.get("title", "Untitled Pic"),
@@ -558,26 +558,22 @@ async def web_moderation_callback_handler(event):
             })
             await asyncio.to_thread(_increment_web_creator_stat, creator_uid, "totalPhotos", creator_name, creator_photo)
             await asyncio.to_thread(_patch_web_pending_doc, doc_id, {"photos": pic_items})
-            feedback = f"✅ {target.get('title')} Approve হয়ে লাইভ হয়েছে!"
+            feedback = f"✅ {target.get('title') or 'Pic'} ওয়েবসাইটে লাইভ হয়েছে!"
     else:
         await event.answer("Unknown action", alert=True)
         return
 
     await event.answer(feedback, alert=False)
 
+    try:
+        done_label = "✅ লাইভ করা হয়েছে" if action in ("app", "api") else "❌ ডিলিট করা হয়েছে"
+        await event.edit(buttons=[[Button.inline(done_label, b"wmod:done")]])
+    except Exception:
+        pass
+
     refreshed = await asyncio.to_thread(_get_web_pending_doc, doc_id)
     if not refreshed or (not (refreshed.get("parts") or refreshed.get("photos"))):
         await asyncio.to_thread(_delete_web_pending_doc, doc_id)
-        try:
-            await event.edit(buttons=None)
-        except Exception:
-            pass
-    else:
-        try:
-            new_btns = _build_web_mod_buttons(doc_id, refreshed)
-            await event.edit(buttons=new_btns if new_btns else None)
-        except Exception:
-            pass
 
 
 async def _poll_web_pending_uploads():
