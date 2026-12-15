@@ -1,9 +1,4 @@
 import os
-import pymongo
-from telethon import TelegramClient, events, Button
-from telethon.tl.types import DocumentAttributeFilename
-from datetime import datetime, timezone
-import os
 import json
 import urllib.error
 import urllib.parse
