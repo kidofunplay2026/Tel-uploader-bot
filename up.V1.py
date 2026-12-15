@@ -211,19 +211,18 @@ async def process_upload_task(original_msg, storage_key: str, storage_name: str,
             download_url_link = f"{file_url_link}?download=1"
         else:
             bucket = b2_api.get_bucket_by_name(B2_BUCKET_NAME)
+            inline_header = f'inline; filename="{unique_filename}"'
+            att_header = f'attachment; filename="{unique_filename}"'
             bucket.upload_local_file(
                 local_file=local_path,
                 file_name=unique_filename,
                 content_type=content_type,
-                file_infos={'b2-content-disposition': f'inline; filename="{unique_filename}"'}
+                file_infos={'b2-content-disposition': inline_header}
             )
             file_url_link = f"https://stream.relexmovizone.online/file/{B2_BUCKET_NAME}/{unique_filename}"
             base_b2_download = b2_api.get_download_url_for_file_name(B2_BUCKET_NAME, unique_filename)
             sep = "&" if "?" in base_b2_download else "?"
-            download_url_link = (
-                f"{base_b2_download}{sep}b2contentdisposition="
-                f"{urllib.parse.quote(f'attachment; filename=\"{unique_filename}\"')}"
-            )
+            download_url_link = f"{base_b2_download}{sep}b2contentdisposition={urllib.parse.quote(att_header)}"
 
         files_collection.insert_one({
             '_id': global_file_id,
