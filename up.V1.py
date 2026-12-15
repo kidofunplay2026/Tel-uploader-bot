@@ -3,6 +3,15 @@ import pymongo
 from telethon import TelegramClient, events, Button
 from telethon.tl.types import DocumentAttributeFilename
 from datetime import datetime, timezone
+import os
+import json
+import urllib.error
+import urllib.parse
+import urllib.request
+import pymongo
+from telethon import TelegramClient, events, Button
+from telethon.tl.types import DocumentAttributeFilename
+from datetime import datetime, timezone
 import boto3
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import threading
@@ -245,6 +254,365 @@ async def process_upload_task(original_msg, storage_key: str, storage_name: str,
                 pass
 
 
+# ==============================================================================
+# --- Website Pending Uploads Moderation Bridge -> Channel: -1005834303424 ---
+# ==============================================================================
+WEB_MOD_CHANNEL_ID = int(os.environ.get("WEB_MOD_CHANNEL_ID", -1005834303424))
+FIREBASE_PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "fuck-5111c")
+_FIRESTORE_BASE_URL = f"https://firestore.googleapis.com/v1/projects/{FIREBASE_PROJECT_ID}/databases/(default)/documents"
+_seen_pending_doc_ids = set()
+_web_mod_poller_started = False
+
+
+def _fs_extract(val):
+    if not isinstance(val, dict):
+        return val
+    if "stringValue" in val:
+        return val["stringValue"]
+    if "integerValue" in val:
+        return int(val["integerValue"])
+    if "doubleValue" in val:
+        return float(val["doubleValue"])
+    if "booleanValue" in val:
+        return bool(val["booleanValue"])
+    if "nullValue" in val:
+        return None
+    if "arrayValue" in val:
+        return [_fs_extract(v) for v in val["arrayValue"].get("values", [])]
+    if "mapValue" in val:
+        return {k: _fs_extract(v) for k, v in val["mapValue"].get("fields", {}).items()}
+    return None
+
+
+def _fs_encode(val):
+    if val is None:
+        return {"nullValue": None}
+    if isinstance(val, bool):
+        return {"booleanValue": val}
+    if isinstance(val, int):
+        return {"integerValue": str(val)}
+    if isinstance(val, float):
+        return {"doubleValue": val}
+    if isinstance(val, str):
+        return {"stringValue": val}
+    if isinstance(val, list):
+        return {"arrayValue": {"values": [_fs_encode(x) for x in val]}}
+    if isinstance(val, dict):
+        return {"mapValue": {"fields": {k: _fs_encode(v) for k, v in val.items()}}}
+    return {"stringValue": str(val)}
+
+
+def _fs_doc_dict(doc_obj):
+    return {k: _fs_extract(v) for k, v in (doc_obj.get("fields") or {}).items()}
+
+
+def _fs_req(method, url, payload=None):
+    raw_body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=raw_body, method=method)
+    req.add_header("Content-Type", "application/json")
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        txt = resp.read().decode("utf-8")
+        return json.loads(txt) if txt else {}
+
+
+def _list_web_pending_docs():
+    res = _fs_req("GET", f"{_FIRESTORE_BASE_URL}/pending_uploads?pageSize=50")
+    out = []
+    for d in res.get("documents", []):
+        doc_id = (d.get("name") or "").split("/")[-1]
+        if doc_id:
+            out.append((doc_id, _fs_doc_dict(d)))
+    return out
+
+
+def _get_web_pending_doc(doc_id):
+    try:
+        d = _fs_req("GET", f"{_FIRESTORE_BASE_URL}/pending_uploads/{urllib.parse.quote(doc_id)}")
+        if "fields" in d:
+            return _fs_doc_dict(d)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
+    return None
+
+
+def _patch_web_pending_doc(doc_id, data_dict):
+    mask = "&".join(f"updateMask.fieldPaths={urllib.parse.quote(k)}" for k in data_dict.keys())
+    _fs_req("PATCH", f"{_FIRESTORE_BASE_URL}/pending_uploads/{urllib.parse.quote(doc_id)}?{mask}", {
+        "fields": {k: _fs_encode(v) for k, v in data_dict.items()}
+    })
+
+
+def _delete_web_pending_doc(doc_id):
+    try:
+        _fs_req("DELETE", f"{_FIRESTORE_BASE_URL}/pending_uploads/{urllib.parse.quote(doc_id)}")
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+
+
+def _publish_live_video_item(live_payload):
+    _fs_req("POST", f"{_FIRESTORE_BASE_URL}/videos", {
+        "fields": {k: _fs_encode(v) for k, v in live_payload.items()}
+    })
+
+
+def _increment_web_creator_stat(creator_uid, field_name, creator_name="", creator_photo=""):
+    safe_uid = urllib.parse.quote(creator_uid)
+    url = f"{_FIRESTORE_BASE_URL}/creator_stats/{safe_uid}"
+    existing = {}
+    cur_val = 0
+    try:
+        doc = _fs_req("GET", url)
+        if "fields" in doc:
+            existing = _fs_doc_dict(doc)
+            cur_val = int(existing.get(field_name) or 0)
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+
+    existing[field_name] = cur_val + 1
+    if creator_name:
+        existing["creatorName"] = creator_name
+    if creator_photo:
+        existing["creatorPhoto"] = creator_photo
+
+    mask = "&".join(f"updateMask.fieldPaths={urllib.parse.quote(k)}" for k in existing.keys())
+    _fs_req("PATCH", f"{url}?{mask}", {
+        "fields": {k: _fs_encode(v) for k, v in existing.items()}
+    })
+
+
+def _delete_media_from_r2_and_b2(item_obj):
+    storage_key = (item_obj.get("storageKey") or "").strip()
+    if not storage_key:
+        return
+
+    try:
+        r2_client.delete_object(Bucket=R2_BUCKET_NAME, Key=storage_key)
+    except Exception as e:
+        print(f"[WebMod] R2 delete error ({storage_key}): {e}")
+
+    try:
+        b2_bkt = b2_api.get_bucket_by_name(B2_BUCKET_NAME)
+        versions = b2_bkt.list_file_versions(storage_key, fetch_count=10)
+        for fv in versions.files:
+            b2_bkt.delete_file_version(fv.id_, fv.file_name)
+    except Exception as e:
+        print(f"[WebMod] B2 delete error ({storage_key}): {e}")
+
+
+def _build_web_mod_buttons(doc_id, data):
+    buttons = []
+    for p in data.get("parts") or []:
+        pid = str(p.get("partId") or f"part_{p.get('partNumber', 1)}")[:20]
+        label = str(p.get("title") or f"Part {p.get('partNumber', 1)}")[:20]
+        buttons.append([
+            Button.inline(f"✅ {label}", f"wmod:app:{doc_id[:16]}:{pid}".encode("utf-8")),
+            Button.inline(f"❌ Del {label}", f"wmod:rjp:{doc_id[:16]}:{pid}".encode("utf-8")),
+        ])
+
+    for pic in data.get("photos") or []:
+        pic_id = str(pic.get("picId") or f"pic_{pic.get('picNumber', 1)}")[:20]
+        label = f"Pic {pic.get('picNumber', 1)}"
+        buttons.append([
+            Button.inline(f"✅ {label}", f"wmod:api:{doc_id[:16]}:{pic_id}".encode("utf-8")),
+            Button.inline(f"❌ Del {label}", f"wmod:rji:{doc_id[:16]}:{pic_id}".encode("utf-8")),
+        ])
+    return buttons
+
+
+def _find_pending_by_prefix(short_id):
+    for full_id, d in _list_web_pending_docs():
+        if full_id == short_id or full_id.startswith(short_id):
+            return full_id, d
+    return None, None
+
+
+async def _send_pending_to_channel(doc_id, data):
+    title = data.get("title", "Untitled")
+    creator = data.get("uploaderName", "Creator")
+    category = data.get("category", "General")
+    tags = ", ".join(data.get("tags") or []) or "-"
+    parts_cnt = len(data.get("parts") or [])
+    pics_cnt = len(data.get("photos") or [])
+
+    lines = [
+        "🌐 **Website Upload Pending**",
+        f"• **Title:** {title}",
+        f"• **Creator:** {creator}",
+        f"• **Category:** {category} | **Tags:** {tags}",
+        f"• **Parts:** {parts_cnt} | **Pics:** {pics_cnt}",
+    ]
+    for p in data.get("parts") or []:
+        if p.get("videoUrl"):
+            lines.append(f"🎬 {p.get('title')}: `{p.get('videoUrl')}`")
+    for pic in data.get("photos") or []:
+        if pic.get("url"):
+            lines.append(f"🖼️ Pic {pic.get('picNumber', 1)} ({pic.get('aspectRatio', 'auto')}): `{pic.get('url')}`")
+
+    btns = _build_web_mod_buttons(doc_id, data)
+    await bot.send_message(WEB_MOD_CHANNEL_ID, "\n".join(lines), buttons=btns if btns else None)
+
+
+@bot.on(events.CallbackQuery(pattern=b"^wmod:"))
+async def web_moderation_callback_handler(event):
+    raw = event.data.decode("utf-8", errors="ignore")
+    parts_cb = raw.split(":", 3)
+    if len(parts_cb) != 4:
+        await event.answer("Invalid callback", alert=True)
+        return
+
+    _, action, short_doc_id, short_item_id = parts_cb
+    doc_id, data = await asyncio.to_thread(_find_pending_by_prefix, short_doc_id)
+    if not doc_id or not data:
+        await event.answer("এই আপলোডটি আগেই শেষ হয়েছে বা পাওয়া যায়নি।", alert=True)
+        return
+
+    creator_uid = str(data.get("uploaderUid") or data.get("uploaderEmail") or "official_creator").strip()
+    creator_name = str(data.get("uploaderName") or "Creator").strip()
+    creator_photo = str(data.get("uploaderPhoto") or "").strip()
+    vid_parts = list(data.get("parts") or [])
+    pic_items = list(data.get("photos") or [])
+
+    if action in ("app", "rjp"):
+        target = next(
+            (x for x in vid_parts if str(x.get("partId") or f"part_{x.get('partNumber')}")[:20] == short_item_id),
+            None,
+        )
+        if not target:
+            await event.answer("এই পার্টটি আগেই প্রসেস হয়েছে।", alert=True)
+            return
+
+        vid_parts = [x for x in vid_parts if str(x.get("partId") or f"part_{x.get('partNumber')}")[:20] != short_item_id]
+
+        if action == "rjp":
+            await asyncio.to_thread(_delete_media_from_r2_and_b2, target)
+            await asyncio.to_thread(_patch_web_pending_doc, doc_id, {"parts": vid_parts})
+            feedback = f"❌ {target.get('title')} ডিলিট হয়েছে (R2/B2 থেকে রিমুভড)"
+        else:
+            await asyncio.to_thread(_publish_live_video_item, {
+                "title": target.get("title") or data.get("title", "Untitled"),
+                "parentTitle": data.get("title", ""),
+                "description": data.get("description", ""),
+                "category": data.get("category", "General"),
+                "tags": data.get("tags") or [],
+                "width": int(target.get("width") or 0),
+                "height": int(target.get("height") or 0),
+                "aspectRatio": target.get("aspectRatio") or "auto",
+                "year": data.get("year", ""),
+                "poster": (pic_items[0]["url"] if pic_items else data.get("poster", "icon-192.png")),
+                "videoUrl": target.get("videoUrl", ""),
+                "storageKey": target.get("storageKey", ""),
+                "mediaType": "video",
+                "parts": [target],
+                "views": 0,
+                "liveViews": 0,
+                "isPinned": False,
+                "isTrending": str(data.get("category", "")).lower() == "trending",
+                "uploaderUid": creator_uid,
+                "uploaderName": creator_name,
+                "uploaderEmail": data.get("uploaderEmail", ""),
+                "uploaderPhoto": creator_photo,
+            })
+            await asyncio.to_thread(_increment_web_creator_stat, creator_uid, "totalVideos", creator_name, creator_photo)
+            await asyncio.to_thread(_patch_web_pending_doc, doc_id, {"parts": vid_parts})
+            feedback = f"✅ {target.get('title')} Approve হয়ে লাইভ হয়েছে!"
+
+    elif action in ("api", "rji"):
+        target = next(
+            (x for x in pic_items if str(x.get("picId") or f"pic_{x.get('picNumber')}")[:20] == short_item_id),
+            None,
+        )
+        if not target:
+            await event.answer("এই পিকটি আগেই প্রসেস হয়েছে।", alert=True)
+            return
+
+        pic_items = [x for x in pic_items if str(x.get("picId") or f"pic_{x.get('picNumber')}")[:20] != short_item_id]
+
+        if action == "rji":
+            await asyncio.to_thread(_delete_media_from_r2_and_b2, target)
+            await asyncio.to_thread(_patch_web_pending_doc, doc_id, {"photos": pic_items})
+            feedback = f"❌ {target.get('title')} ডিলিট হয়েছে (R2/B2 থেকে রিমুভড)"
+        else:
+            await asyncio.to_thread(_publish_live_video_item, {
+                "title": target.get("title") or data.get("title", "Untitled Pic"),
+                "parentTitle": data.get("title", ""),
+                "description": data.get("description", ""),
+                "category": data.get("category", "General"),
+                "tags": data.get("tags") or [],
+                "width": int(target.get("width") or 0),
+                "height": int(target.get("height") or 0),
+                "aspectRatio": target.get("aspectRatio") or "auto",
+                "year": data.get("year", ""),
+                "poster": target.get("url", "icon-192.png"),
+                "videoUrl": target.get("url", ""),
+                "storageKey": target.get("storageKey", ""),
+                "mediaType": "photo",
+                "parts": [],
+                "views": 0,
+                "liveViews": 0,
+                "isPinned": False,
+                "isTrending": str(data.get("category", "")).lower() == "trending",
+                "uploaderUid": creator_uid,
+                "uploaderName": creator_name,
+                "uploaderEmail": data.get("uploaderEmail", ""),
+                "uploaderPhoto": creator_photo,
+            })
+            await asyncio.to_thread(_increment_web_creator_stat, creator_uid, "totalPhotos", creator_name, creator_photo)
+            await asyncio.to_thread(_patch_web_pending_doc, doc_id, {"photos": pic_items})
+            feedback = f"✅ {target.get('title')} Approve হয়ে লাইভ হয়েছে!"
+    else:
+        await event.answer("Unknown action", alert=True)
+        return
+
+    await event.answer(feedback, alert=False)
+
+    refreshed = await asyncio.to_thread(_get_web_pending_doc, doc_id)
+    if not refreshed or (not (refreshed.get("parts") or refreshed.get("photos"))):
+        await asyncio.to_thread(_delete_web_pending_doc, doc_id)
+        try:
+            await event.edit(buttons=None)
+        except Exception:
+            pass
+    else:
+        try:
+            new_btns = _build_web_mod_buttons(doc_id, refreshed)
+            await event.edit(buttons=new_btns if new_btns else None)
+        except Exception:
+            pass
+
+
+async def _poll_web_pending_uploads():
+    try:
+        initial = await asyncio.to_thread(_list_web_pending_docs)
+        for doc_id, _ in initial:
+            _seen_pending_doc_ids.add(doc_id)
+    except Exception as e:
+        print(f"[WebMod] Initial poll error: {e}")
+
+    while True:
+        await asyncio.sleep(4)
+        try:
+            current = await asyncio.to_thread(_list_web_pending_docs)
+            for doc_id, d in current:
+                if doc_id not in _seen_pending_doc_ids:
+                    _seen_pending_doc_ids.add(doc_id)
+                    if d.get("status") == "pending":
+                        await _send_pending_to_channel(doc_id, d)
+        except Exception as e:
+            print(f"[WebMod] Poll error: {e}")
+
+
+@bot.on(events.NewMessage(incoming=True))
+async def _start_web_mod_poller_on_activity(event):
+    global _web_mod_poller_started
+    if not _web_mod_poller_started:
+        _web_mod_poller_started = True
+        asyncio.create_task(_poll_web_pending_uploads())
+
+
 class SimpleHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -265,4 +633,6 @@ if __name__ == "__main__":
     threading.Thread(target=run_server, daemon=True).start()
     print(f"HTTP Server started on port {port}")
     print("Bot is starting...")
+    bot.loop.create_task(_poll_web_pending_uploads())
+    _web_mod_poller_started = True
     bot.run_until_disconnected()
