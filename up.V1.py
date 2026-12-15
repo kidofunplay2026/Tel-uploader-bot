@@ -162,7 +162,7 @@ async def media_handler(event):
 @bot.on(events.CallbackQuery)
 async def callback_handler(event):
     raw_data = event.data.decode("utf-8", errors="ignore")
-    if ":" not in raw_data:
+    if ":" not in raw_data or raw_data.startswith("wmod:"):
         return
 
     storage_key, msg_id_str = raw_data.split(":", 1)
@@ -345,9 +345,33 @@ def _delete_web_pending_doc(doc_id):
 
 
 def _publish_live_video_item(live_payload):
-    _fs_req("POST", f"{_FIRESTORE_BASE_URL}/videos", {
+    res = _fs_req("POST", f"{_FIRESTORE_BASE_URL}/videos", {
         "fields": {k: _fs_encode(v) for k, v in live_payload.items()}
     })
+    return (res.get("name") or "").split("/")[-1]
+
+
+def _delete_live_video_doc(live_doc_id):
+    if not live_doc_id:
+        return
+    try:
+        _fs_req("DELETE", f"{_FIRESTORE_BASE_URL}/videos/{urllib.parse.quote(live_doc_id)}")
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+
+
+def _list_live_videos_by_parent_title(parent_title):
+    if not parent_title:
+        return []
+    res = _fs_req("GET", f"{_FIRESTORE_BASE_URL}/videos?pageSize=100")
+    matched_ids = []
+    for d in res.get("documents", []):
+        doc_id = (d.get("name") or "").split("/")[-1]
+        fields = _fs_doc_dict(d)
+        if doc_id and fields.get("parentTitle") == parent_title:
+            matched_ids.append((doc_id, fields))
+    return matched_ids
 
 
 def _increment_web_creator_stat(creator_uid, field_name, creator_name="", creator_photo=""):
@@ -377,6 +401,8 @@ def _increment_web_creator_stat(creator_uid, field_name, creator_name="", creato
 
 
 def _delete_media_from_r2_and_b2(item_obj):
+    if not isinstance(item_obj, dict):
+        return
     storage_key = (item_obj.get("storageKey") or "").strip()
     if not storage_key:
         return
@@ -402,6 +428,27 @@ def _find_pending_by_prefix(short_id):
     return None, None
 
 
+def _build_storage_choice_buttons(kind_code: str, short_doc: str, short_item: str):
+    return [
+        [
+            Button.inline("☁️ Load to R2", f"wmod:st_r2:{kind_code}:{short_doc}:{short_item}".encode("utf-8")),
+            Button.inline("📦 Load to B2", f"wmod:st_b2:{kind_code}:{short_doc}:{short_item}".encode("utf-8")),
+        ],
+        [
+            Button.inline("↩️ Back", f"wmod:bk:{kind_code}:{short_doc}:{short_item}".encode("utf-8")),
+        ],
+    ]
+
+
+def _build_item_default_buttons(kind_code: str, short_doc: str, short_item: str):
+    app_code = "app" if kind_code == "v" else "api"
+    del_code = "rjp" if kind_code == "v" else "rji"
+    return [[
+        Button.inline("✅ Accept Live", f"wmod:{app_code}:{short_doc}:{short_item}".encode("utf-8")),
+        Button.inline("❌ Delete", f"wmod:{del_code}:{short_doc}:{short_item}".encode("utf-8")),
+    ]]
+
+
 async def _send_pending_to_channel(doc_id, data):
     title = data.get("title", "Untitled")
     creator = data.get("uploaderName", "Creator")
@@ -417,16 +464,24 @@ async def _send_pending_to_channel(doc_id, data):
     )
     await bot.send_message(WEB_MOD_CHANNEL_ID, header_text)
 
+    thumb_url = (data.get("thumbnailUrl") or data.get("poster") or "").strip()
+    if thumb_url and thumb_url != "icon-192.png":
+        try:
+            await bot.send_file(
+                WEB_MOD_CHANNEL_ID,
+                thumb_url,
+                caption=f"🖼️ **16:9 Thumbnail** ({title})"
+            )
+        except Exception as e:
+            print(f"[WebMod] send_file thumbnail error: {e}")
+
     for idx, p in enumerate(data.get("parts") or []):
         v_url = p.get("videoUrl")
         if not v_url:
             continue
         pid = str(p.get("partId") or f"part_{p.get('partNumber', idx + 1)}")[:20]
         p_title = str(p.get("title") or f"Part {p.get('partNumber', idx + 1)}")
-        btns = [[
-            Button.inline("✅ Accept Live", f"wmod:app:{short_doc}:{pid}".encode("utf-8")),
-            Button.inline("❌ Delete", f"wmod:rjp:{short_doc}:{pid}".encode("utf-8")),
-        ]]
+        btns = _build_item_default_buttons("v", short_doc, pid)
         caption = f"🎬 **{p_title}** ({title})"
         try:
             await bot.send_file(WEB_MOD_CHANNEL_ID, v_url, caption=caption, buttons=btns)
@@ -440,10 +495,7 @@ async def _send_pending_to_channel(doc_id, data):
             continue
         pic_id = str(pic.get("picId") or f"pic_{pic.get('picNumber', idx + 1)}")[:20]
         pic_label = f"Pic {pic.get('picNumber', idx + 1)}"
-        btns = [[
-            Button.inline("✅ Accept Live", f"wmod:api:{short_doc}:{pic_id}".encode("utf-8")),
-            Button.inline("❌ Delete", f"wmod:rji:{short_doc}:{pic_id}".encode("utf-8")),
-        ]]
+        btns = _build_item_default_buttons("i", short_doc, pic_id)
         caption = f"🖼️ **{pic_label}** ({title})"
         try:
             await bot.send_file(WEB_MOD_CHANNEL_ID, pic_url, caption=caption, buttons=btns)
@@ -451,16 +503,112 @@ async def _send_pending_to_channel(doc_id, data):
             print(f"[WebMod] send_file photo error: {e}")
             await bot.send_message(WEB_MOD_CHANNEL_ID, f"{caption}\n`{pic_url}`", buttons=btns)
 
+    all_del_btn = [[Button.inline("🗑️ All Delete (Web + R2 + B2)", f"wmod:delall:{short_doc}:all".encode("utf-8"))]]
+    await bot.send_message(
+        WEB_MOD_CHANNEL_ID,
+        f"📦 **সব ফাইল একসাথে ডিলিট করুন** ({title})\nভিডিও, থাম্বনেইল ও সব সাধারণ পিক একবারে ডিলিট করতে নিচের বাটনে চাপুন।",
+        buttons=all_del_btn
+    )
+
+
+async def _execute_all_delete(doc_id, data):
+    parent_title = str(data.get("title") or "").strip()
+
+    for p in (data.get("parts") or []):
+        await asyncio.to_thread(_delete_media_from_r2_and_b2, p)
+
+    for pic in (data.get("photos") or []):
+        await asyncio.to_thread(_delete_media_from_r2_and_b2, pic)
+
+    thumb_key = str(data.get("thumbnailStorageKey") or "").strip()
+    if thumb_key:
+        await asyncio.to_thread(_delete_media_from_r2_and_b2, {"storageKey": thumb_key})
+
+    for live_doc_id, live_fields in (data.get("publishedLiveItems") or []):
+        if isinstance(live_fields, dict):
+            await asyncio.to_thread(_delete_media_from_r2_and_b2, live_fields)
+        if live_doc_id:
+            await asyncio.to_thread(_delete_live_video_doc, live_doc_id)
+
+    if parent_title:
+        matched_live = await asyncio.to_thread(_list_live_videos_by_parent_title, parent_title)
+        for live_doc_id, live_fields in matched_live:
+            await asyncio.to_thread(_delete_media_from_r2_and_b2, live_fields)
+            await asyncio.to_thread(_delete_live_video_doc, live_doc_id)
+
+    await asyncio.to_thread(_delete_web_pending_doc, doc_id)
+
 
 @bot.on(events.CallbackQuery(pattern=b"^wmod:"))
 async def web_moderation_callback_handler(event):
     raw = event.data.decode("utf-8", errors="ignore")
-    parts_cb = raw.split(":", 3)
-    if len(parts_cb) != 4:
+    parts_cb = raw.split(":")
+    if len(parts_cb) < 4:
         await event.answer("Invalid callback", alert=True)
         return
 
-    _, action, short_doc_id, short_item_id = parts_cb
+    action = parts_cb[1]
+    if action == "done":
+        await event.answer("প্রসেস সম্পন্ন হয়েছে।", alert=False)
+        return
+
+    if action == "delall":
+        short_doc_id = parts_cb[2]
+        doc_id, data = await asyncio.to_thread(_find_pending_by_prefix, short_doc_id)
+        if not doc_id or not data:
+            await event.answer("এই ফাইলটি আগেই ডিলিট হয়েছে।", alert=True)
+            return
+
+        await _execute_all_delete(doc_id, data)
+        await event.answer("🗑️ সব ভিডিও, থাম্বনেইল ও পিক একসাথে ডিলিট হয়েছে!", alert=True)
+        try:
+            await event.edit("🗑️ **সব ফাইল (ভিডিও, থাম্বনেইল ও সাধারণ পিক) ওয়েবসাইট, R2 ও B2 থেকে ডিলিট করা হয়েছে!**", buttons=[])
+        except Exception:
+            pass
+        return
+
+    if action in ("app", "api"):
+        kind_code = "v" if action == "app" else "i"
+        short_doc_id = parts_cb[2]
+        short_item_id = parts_cb[3]
+        await event.answer("নির্দেশনা: ফাইলটি R2 নাকি B2-এ লোড দেবেন সিলেক্ট করুন।", alert=False)
+        try:
+            await event.edit(
+                buttons=_build_storage_choice_buttons(kind_code, short_doc_id, short_item_id)
+            )
+        except Exception:
+            pass
+        return
+
+    if action == "bk":
+        kind_code = parts_cb[2]
+        short_doc_id = parts_cb[3]
+        short_item_id = parts_cb[4] if len(parts_cb) > 4 else ""
+        await event.answer("ফিরে আসা হয়েছে।", alert=False)
+        try:
+            await event.edit(
+                buttons=_build_item_default_buttons(kind_code, short_doc_id, short_item_id)
+            )
+        except Exception:
+            pass
+        return
+
+    if action in ("st_r2", "st_b2") and len(parts_cb) >= 5:
+        chosen_storage_key = "r2" if action == "st_r2" else "b2"
+        chosen_storage_name = "Cloudflare R2" if chosen_storage_key == "r2" else "Backblaze B2"
+        chosen_bucket = R2_BUCKET_NAME if chosen_storage_key == "r2" else B2_BUCKET_NAME
+        kind_code = parts_cb[2]
+        short_doc_id = parts_cb[3]
+        short_item_id = parts_cb[4]
+        effective_action = "app" if kind_code == "v" else "api"
+    else:
+        effective_action = action
+        short_doc_id = parts_cb[2]
+        short_item_id = parts_cb[3]
+        chosen_storage_key = ""
+        chosen_storage_name = ""
+        chosen_bucket = ""
+
     doc_id, data = await asyncio.to_thread(_find_pending_by_prefix, short_doc_id)
     if not doc_id or not data:
         await event.answer("এই আইটেমটি আগেই প্রসেস হয়েছে বা পাওয়া যায়নি।", alert=True)
@@ -471,8 +619,11 @@ async def web_moderation_callback_handler(event):
     creator_photo = str(data.get("uploaderPhoto") or "").strip()
     vid_parts = list(data.get("parts") or [])
     pic_items = list(data.get("photos") or [])
+    thumb_poster_url = str(data.get("thumbnailUrl") or data.get("poster") or "icon-192.png").strip() or "icon-192.png"
+    gallery_poster_urls = [x.get("url") for x in pic_items if isinstance(x, dict) and x.get("url")]
+    published_live_refs = list(data.get("publishedLiveItems") or [])
 
-    if action in ("app", "rjp"):
+    if effective_action in ("app", "rjp"):
         target = next(
             (x for x in vid_parts if str(x.get("partId") or f"part_{x.get('partNumber')}")[:20] == short_item_id),
             None,
@@ -483,12 +634,12 @@ async def web_moderation_callback_handler(event):
 
         vid_parts = [x for x in vid_parts if str(x.get("partId") or f"part_{x.get('partNumber')}")[:20] != short_item_id]
 
-        if action == "rjp":
+        if effective_action == "rjp":
             await asyncio.to_thread(_delete_media_from_r2_and_b2, target)
             await asyncio.to_thread(_patch_web_pending_doc, doc_id, {"parts": vid_parts})
             feedback = f"❌ {target.get('title')} ডিলিট হয়েছে!"
         else:
-            await asyncio.to_thread(_publish_live_video_item, {
+            live_payload = {
                 "title": target.get("title") or data.get("title", "Untitled"),
                 "parentTitle": data.get("title", ""),
                 "description": data.get("description", ""),
@@ -498,9 +649,14 @@ async def web_moderation_callback_handler(event):
                 "height": int(target.get("height") or 0),
                 "aspectRatio": target.get("aspectRatio") or "auto",
                 "year": data.get("year", ""),
-                "poster": (pic_items[0]["url"] if pic_items else data.get("poster", "icon-192.png")),
+                "poster": thumb_poster_url,
+                "thumbnailUrl": thumb_poster_url,
+                "photos": pic_items,
+                "galleryPosters": gallery_poster_urls,
                 "videoUrl": target.get("videoUrl", ""),
                 "storageKey": target.get("storageKey", ""),
+                "storageType": chosen_storage_name,
+                "storageBucket": chosen_bucket,
                 "mediaType": "video",
                 "parts": [target],
                 "views": 0,
@@ -511,12 +667,21 @@ async def web_moderation_callback_handler(event):
                 "uploaderName": creator_name,
                 "uploaderEmail": data.get("uploaderEmail", ""),
                 "uploaderPhoto": creator_photo,
-            })
+            }
+            created_live_id = await asyncio.to_thread(_publish_live_video_item, live_payload)
+            if created_live_id:
+                published_live_refs.append({
+                    "id": created_live_id,
+                    "storageKey": target.get("storageKey", "")
+                })
             await asyncio.to_thread(_increment_web_creator_stat, creator_uid, "totalVideos", creator_name, creator_photo)
-            await asyncio.to_thread(_patch_web_pending_doc, doc_id, {"parts": vid_parts})
-            feedback = f"✅ {target.get('title')} ওয়েবসাইটে লাইভ হয়েছে!"
+            await asyncio.to_thread(_patch_web_pending_doc, doc_id, {
+                "parts": vid_parts,
+                "publishedLiveItems": published_live_refs
+            })
+            feedback = f"✅ {target.get('title')} [{chosen_storage_name}] ওয়েবসাইটে লাইভ হয়েছে!"
 
-    elif action in ("api", "rji"):
+    elif effective_action in ("api", "rji"):
         target = next(
             (x for x in pic_items if str(x.get("picId") or f"pic_{x.get('picNumber')}")[:20] == short_item_id),
             None,
@@ -527,12 +692,13 @@ async def web_moderation_callback_handler(event):
 
         pic_items = [x for x in pic_items if str(x.get("picId") or f"pic_{x.get('picNumber')}")[:20] != short_item_id]
 
-        if action == "rji":
+        if effective_action == "rji":
             await asyncio.to_thread(_delete_media_from_r2_and_b2, target)
             await asyncio.to_thread(_patch_web_pending_doc, doc_id, {"photos": pic_items})
             feedback = f"❌ {target.get('title') or 'Pic'} ডিলিট হয়েছে!"
         else:
-            await asyncio.to_thread(_publish_live_video_item, {
+            pic_url = target.get("url", "icon-192.png")
+            live_payload = {
                 "title": target.get("title") or data.get("title", "Untitled Pic"),
                 "parentTitle": data.get("title", ""),
                 "description": data.get("description", ""),
@@ -542,9 +708,14 @@ async def web_moderation_callback_handler(event):
                 "height": int(target.get("height") or 0),
                 "aspectRatio": target.get("aspectRatio") or "auto",
                 "year": data.get("year", ""),
-                "poster": target.get("url", "icon-192.png"),
-                "videoUrl": target.get("url", ""),
+                "poster": thumb_poster_url if thumb_poster_url != "icon-192.png" else pic_url,
+                "thumbnailUrl": thumb_poster_url if thumb_poster_url != "icon-192.png" else pic_url,
+                "photos": [target],
+                "galleryPosters": [pic_url] if pic_url else [],
+                "videoUrl": pic_url,
                 "storageKey": target.get("storageKey", ""),
+                "storageType": chosen_storage_name,
+                "storageBucket": chosen_bucket,
                 "mediaType": "photo",
                 "parts": [],
                 "views": 0,
@@ -555,10 +726,19 @@ async def web_moderation_callback_handler(event):
                 "uploaderName": creator_name,
                 "uploaderEmail": data.get("uploaderEmail", ""),
                 "uploaderPhoto": creator_photo,
-            })
+            }
+            created_live_id = await asyncio.to_thread(_publish_live_video_item, live_payload)
+            if created_live_id:
+                published_live_refs.append({
+                    "id": created_live_id,
+                    "storageKey": target.get("storageKey", "")
+                })
             await asyncio.to_thread(_increment_web_creator_stat, creator_uid, "totalPhotos", creator_name, creator_photo)
-            await asyncio.to_thread(_patch_web_pending_doc, doc_id, {"photos": pic_items})
-            feedback = f"✅ {target.get('title') or 'Pic'} ওয়েবসাইটে লাইভ হয়েছে!"
+            await asyncio.to_thread(_patch_web_pending_doc, doc_id, {
+                "photos": pic_items,
+                "publishedLiveItems": published_live_refs
+            })
+            feedback = f"✅ {target.get('title') or 'Pic'} [{chosen_storage_name}] ওয়েবসাইটে লাইভ হয়েছে!"
     else:
         await event.answer("Unknown action", alert=True)
         return
@@ -566,7 +746,10 @@ async def web_moderation_callback_handler(event):
     await event.answer(feedback, alert=False)
 
     try:
-        done_label = "✅ লাইভ করা হয়েছে" if action in ("app", "api") else "❌ ডিলিট করা হয়েছে"
+        if effective_action in ("app", "api"):
+            done_label = f"✅ লাইভ করা হয়েছে ({chosen_storage_name})"
+        else:
+            done_label = "❌ ডিলিট করা হয়েছে"
         await event.edit(buttons=[[Button.inline(done_label, b"wmod:done")]])
     except Exception:
         pass
