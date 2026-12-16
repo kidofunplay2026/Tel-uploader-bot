@@ -1,5 +1,6 @@
 import os
 import json
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -351,6 +352,15 @@ def _publish_live_video_item(live_payload):
     return (res.get("name") or "").split("/")[-1]
 
 
+def _patch_live_video_doc(live_doc_id, patch_dict):
+    if not live_doc_id or not patch_dict:
+        return
+    mask = "&".join(f"updateMask.fieldPaths={urllib.parse.quote(k)}" for k in patch_dict.keys())
+    _fs_req("PATCH", f"{_FIRESTORE_BASE_URL}/videos/{urllib.parse.quote(live_doc_id)}?{mask}", {
+        "fields": {k: _fs_encode(v) for k, v in patch_dict.items()}
+    })
+
+
 def _delete_live_video_doc(live_doc_id):
     if not live_doc_id:
         return
@@ -361,20 +371,25 @@ def _delete_live_video_doc(live_doc_id):
             raise
 
 
-def _list_live_videos_by_parent_title(parent_title):
-    if not parent_title:
+def _list_live_videos_by_parent_title(parent_title, bundle_id=""):
+    if not parent_title and not bundle_id:
         return []
     res = _fs_req("GET", f"{_FIRESTORE_BASE_URL}/videos?pageSize=100")
     matched_ids = []
     for d in res.get("documents", []):
         doc_id = (d.get("name") or "").split("/")[-1]
         fields = _fs_doc_dict(d)
-        if doc_id and fields.get("parentTitle") == parent_title:
+        if doc_id and (
+            (bundle_id and fields.get("bundleId") == bundle_id)
+            or (parent_title and fields.get("parentTitle") == parent_title)
+        ):
             matched_ids.append((doc_id, fields))
     return matched_ids
 
 
-def _increment_web_creator_stat(creator_uid, field_name, creator_name="", creator_photo=""):
+def _increment_web_creator_stat(creator_uid, field_name, creator_name="", creator_photo="", inc_by=1):
+    if inc_by <= 0:
+        return
     safe_uid = urllib.parse.quote(creator_uid)
     url = f"{_FIRESTORE_BASE_URL}/creator_stats/{safe_uid}"
     existing = {}
@@ -388,7 +403,7 @@ def _increment_web_creator_stat(creator_uid, field_name, creator_name="", creato
         if e.code != 404:
             raise
 
-    existing[field_name] = cur_val + 1
+    existing[field_name] = cur_val + int(inc_by)
     if creator_name:
         existing["creatorName"] = creator_name
     if creator_photo:
@@ -440,6 +455,18 @@ def _build_storage_choice_buttons(kind_code: str, short_doc: str, short_item: st
     ]
 
 
+def _build_bundle_all_accept_buttons(short_doc: str):
+    return [
+        [
+            Button.inline("✅ All Accept → R2 (1 Bundle)", f"wmod:accall_r2:{short_doc}:all".encode("utf-8")),
+            Button.inline("✅ All Accept → B2 (1 Bundle)", f"wmod:accall_b2:{short_doc}:all".encode("utf-8")),
+        ],
+        [
+            Button.inline("🗑️ All Delete (Web + R2 + B2)", f"wmod:delall:{short_doc}:all".encode("utf-8")),
+        ],
+    ]
+
+
 def _build_item_default_buttons(kind_code: str, short_doc: str, short_item: str):
     app_code = "app" if kind_code == "v" else "api"
     del_code = "rjp" if kind_code == "v" else "rji"
@@ -449,17 +476,200 @@ def _build_item_default_buttons(kind_code: str, short_doc: str, short_item: str)
     ]]
 
 
+def _resolve_bundle_id(data, fallback_doc_id=""):
+    existing_bundle_id = str(data.get("bundleId") or "").strip()
+    if existing_bundle_id:
+        return existing_bundle_id
+    clean_prefix = "".join(ch for ch in str(fallback_doc_id or "") if ch.isalnum())[:12] or uuid.uuid4().hex[:8]
+    return f"bundle_{clean_prefix}"
+
+
+def _build_single_bundle_live_payload(
+    data: dict,
+    doc_id: str,
+    selected_parts: list,
+    selected_photos: list,
+    storage_name: str,
+    storage_bucket: str
+):
+    bundle_title = str(data.get("title") or "Untitled Bundle").strip() or "Untitled Bundle"
+    bundle_id = _resolve_bundle_id(data, doc_id)
+    creator_uid = str(data.get("uploaderUid") or data.get("uploaderEmail") or "official_creator").strip()
+    creator_name = str(data.get("uploaderName") or "Creator").strip()
+    creator_photo = str(data.get("uploaderPhoto") or "").strip()
+
+    normalized_parts = []
+    for idx, p in enumerate(selected_parts):
+        if not isinstance(p, dict):
+            continue
+        p_copy = dict(p)
+        p_copy["partNumber"] = p_copy.get("partNumber") or (idx + 1)
+        p_copy["title"] = p_copy.get("title") or f"Part {p_copy['partNumber']}"
+        p_copy["storageType"] = storage_name
+        p_copy["storageBucket"] = storage_bucket
+        normalized_parts.append(p_copy)
+
+    normalized_photos = []
+    for idx, pic in enumerate(selected_photos):
+        if not isinstance(pic, dict):
+            continue
+        pic_copy = dict(pic)
+        pic_copy["picNumber"] = pic_copy.get("picNumber") or (idx + 1)
+        pic_copy["title"] = pic_copy.get("title") or f"Pic {pic_copy['picNumber']}"
+        pic_copy["storageType"] = storage_name
+        pic_copy["storageBucket"] = storage_bucket
+        normalized_photos.append(pic_copy)
+
+    thumb_poster_url = str(data.get("thumbnailUrl") or data.get("poster") or "").strip()
+    first_pic_url = normalized_photos[0].get("url", "") if normalized_photos else ""
+    first_video_url = normalized_parts[0].get("videoUrl", "") if normalized_parts else ""
+
+    resolved_poster = (
+        thumb_poster_url
+        if thumb_poster_url and thumb_poster_url != "icon-192.png"
+        else (first_pic_url or "icon-192.png")
+    )
+
+    gallery_urls = [
+        x.get("url") for x in normalized_photos
+        if isinstance(x, dict) and x.get("url")
+    ]
+
+    primary_media_url = first_video_url or first_pic_url or resolved_poster
+    primary_storage_key = (
+        (normalized_parts[0].get("storageKey") if normalized_parts else "")
+        or (normalized_photos[0].get("storageKey") if normalized_photos else "")
+        or str(data.get("thumbnailStorageKey") or "")
+    )
+
+    first_dims = normalized_parts[0] if normalized_parts else (normalized_photos[0] if normalized_photos else {})
+
+    return {
+        "title": bundle_title,
+        "bundleTitle": bundle_title,
+        "parentTitle": bundle_title,
+        "bundleId": bundle_id,
+        "isBundle": True,
+        "description": data.get("description", ""),
+        "category": data.get("category", "General"),
+        "tags": data.get("tags") or [],
+        "width": int(first_dims.get("width") or 0),
+        "height": int(first_dims.get("height") or 0),
+        "aspectRatio": first_dims.get("aspectRatio") or "auto",
+        "year": data.get("year", ""),
+        "poster": resolved_poster,
+        "thumbnailUrl": resolved_poster,
+        "defaultUrl": first_video_url or primary_media_url,
+        "videoUrl": primary_media_url,
+        "storageKey": primary_storage_key,
+        "storageType": storage_name,
+        "storageBucket": storage_bucket,
+        "mediaType": "bundle",
+        "parts": normalized_parts,
+        "photos": normalized_photos,
+        "videoCount": len(normalized_parts),
+        "photoCount": len(normalized_photos),
+        "galleryPosters": gallery_urls,
+        "views": 0,
+        "liveViews": 0,
+        "isPinned": False,
+        "isTrending": str(data.get("category", "")).lower() == "trending",
+        "uploaderUid": creator_uid,
+        "uploaderName": creator_name,
+        "uploaderEmail": data.get("uploaderEmail", ""),
+        "uploaderPhoto": creator_photo,
+        "emailVerified": True,
+        "isVerifiedUser": True,
+    }
+
+
+async def _publish_or_merge_into_single_bundle(
+    doc_id: str,
+    data: dict,
+    added_parts: list,
+    added_photos: list,
+    storage_name: str,
+    storage_bucket: str
+):
+    bundle_id = _resolve_bundle_id(data, doc_id)
+    bundle_title = str(data.get("title") or "Untitled Bundle").strip()
+    published_live_refs = list(data.get("publishedLiveItems") or [])
+
+    existing_live_doc_id = ""
+    for ref in published_live_refs:
+        if isinstance(ref, dict) and ref.get("id"):
+            existing_live_doc_id = str(ref["id"])
+            break
+
+    if not existing_live_doc_id:
+        matched = await asyncio.to_thread(_list_live_videos_by_parent_title, bundle_title, bundle_id)
+        if matched:
+            existing_live_doc_id = matched[0][0]
+
+    if existing_live_doc_id:
+        try:
+            cur_live = _fs_doc_dict(
+                await asyncio.to_thread(
+                    _fs_req,
+                    "GET",
+                    f"{_FIRESTORE_BASE_URL}/videos/{urllib.parse.quote(existing_live_doc_id)}"
+                )
+            )
+        except Exception:
+            cur_live = {}
+
+        merged_parts = list(cur_live.get("parts") or []) + list(added_parts or [])
+        merged_photos = list(cur_live.get("photos") or []) + list(added_photos or [])
+        merged_data = dict(data)
+        merged_data["bundleId"] = bundle_id
+
+        updated_payload = _build_single_bundle_live_payload(
+            merged_data,
+            doc_id,
+            merged_parts,
+            merged_photos,
+            storage_name,
+            storage_bucket
+        )
+        await asyncio.to_thread(_patch_live_video_doc, existing_live_doc_id, updated_payload)
+        return existing_live_doc_id, bundle_id
+
+    live_payload = _build_single_bundle_live_payload(
+        data,
+        doc_id,
+        added_parts,
+        added_photos,
+        storage_name,
+        storage_bucket
+    )
+    created_id = await asyncio.to_thread(_publish_live_video_item, live_payload)
+    if created_id:
+        published_live_refs.append({
+            "id": created_id,
+            "bundleId": bundle_id,
+            "storageKey": live_payload.get("storageKey", "")
+        })
+        await asyncio.to_thread(_patch_web_pending_doc, doc_id, {
+            "bundleId": bundle_id,
+            "publishedLiveItems": published_live_refs
+        })
+    return created_id, bundle_id
+
+
 async def _send_pending_to_channel(doc_id, data):
     title = data.get("title", "Untitled")
     creator = data.get("uploaderName", "Creator")
     category = data.get("category", "General")
     tags = ", ".join(data.get("tags") or []) or "-"
     short_doc = str(doc_id)[:16]
+    total_vids = len(data.get("parts") or [])
+    total_pics = len(data.get("photos") or [])
 
     header_text = (
-        f"🌐 **Website Upload Pending**\n"
+        f"🌐 **Website Upload Pending (1 Bundle)**\n"
         f"• **Title:** {title}\n"
         f"• **Creator:** {creator}\n"
+        f"• **Bundle Media:** {total_vids} Videos • {total_pics} Pics\n"
         f"• **Category:** {category} | **Tags:** {tags}"
     )
     await bot.send_message(WEB_MOD_CHANNEL_ID, header_text)
@@ -503,16 +713,16 @@ async def _send_pending_to_channel(doc_id, data):
             print(f"[WebMod] send_file photo error: {e}")
             await bot.send_message(WEB_MOD_CHANNEL_ID, f"{caption}\n`{pic_url}`", buttons=btns)
 
-    all_del_btn = [[Button.inline("🗑️ All Delete (Web + R2 + B2)", f"wmod:delall:{short_doc}:all".encode("utf-8"))]]
     await bot.send_message(
         WEB_MOD_CHANNEL_ID,
-        f"📦 **সব ফাইল একসাথে ডিলিট করুন** ({title})\nভিডিও, থাম্বনেইল ও সব সাধারণ পিক একবারে ডিলিট করতে নিচের বাটনে চাপুন।",
-        buttons=all_del_btn
+        f"📦 **পুরো বান্ডেল কন্ট্রোল** ({title})\nসব ভিডিও ও পিক **একটিমাত্র বান্ডেল** হিসেবে লাইভ করতে **All Accept** চাপুন, অথবা সব ডিলিট করতে **All Delete** চাপুন।",
+        buttons=_build_bundle_all_accept_buttons(short_doc)
     )
 
 
 async def _execute_all_delete(doc_id, data):
     parent_title = str(data.get("title") or "").strip()
+    bundle_id = str(data.get("bundleId") or "").strip()
 
     for p in (data.get("parts") or []):
         await asyncio.to_thread(_delete_media_from_r2_and_b2, p)
@@ -530,11 +740,10 @@ async def _execute_all_delete(doc_id, data):
         if live_doc_id:
             await asyncio.to_thread(_delete_live_video_doc, live_doc_id)
 
-    if parent_title:
-        matched_live = await asyncio.to_thread(_list_live_videos_by_parent_title, parent_title)
-        for live_doc_id, live_fields in matched_live:
-            await asyncio.to_thread(_delete_media_from_r2_and_b2, live_fields)
-            await asyncio.to_thread(_delete_live_video_doc, live_doc_id)
+    matched_live = await asyncio.to_thread(_list_live_videos_by_parent_title, parent_title, bundle_id)
+    for live_doc_id, live_fields in matched_live:
+        await asyncio.to_thread(_delete_media_from_r2_and_b2, live_fields)
+        await asyncio.to_thread(_delete_live_video_doc, live_doc_id)
 
     await asyncio.to_thread(_delete_web_pending_doc, doc_id)
 
@@ -550,6 +759,64 @@ async def web_moderation_callback_handler(event):
     action = parts_cb[1]
     if action == "done":
         await event.answer("প্রসেস সম্পন্ন হয়েছে।", alert=False)
+        return
+
+    if action in ("accall_r2", "accall_b2"):
+        chosen_storage_key = "r2" if action == "accall_r2" else "b2"
+        chosen_storage_name = "Cloudflare R2" if chosen_storage_key == "r2" else "Backblaze B2"
+        chosen_bucket = R2_BUCKET_NAME if chosen_storage_key == "r2" else B2_BUCKET_NAME
+        short_doc_id = parts_cb[2]
+
+        doc_id, data = await asyncio.to_thread(_find_pending_by_prefix, short_doc_id)
+        if not doc_id or not data:
+            await event.answer("এই বান্ডেলটি আগেই প্রসেস হয়েছে।", alert=True)
+            return
+
+        all_parts = list(data.get("parts") or [])
+        all_photos = list(data.get("photos") or [])
+        if not all_parts and not all_photos:
+            await asyncio.to_thread(_delete_web_pending_doc, doc_id)
+            await event.answer("বান্ডেলে কোনো ফাইল অবশিষ্ট নেই।", alert=True)
+            return
+
+        creator_uid = str(data.get("uploaderUid") or data.get("uploaderEmail") or "official_creator").strip()
+        creator_name = str(data.get("uploaderName") or "Creator").strip()
+        creator_photo = str(data.get("uploaderPhoto") or "").strip()
+
+        live_id, b_id = await _publish_or_merge_into_single_bundle(
+            doc_id,
+            data,
+            all_parts,
+            all_photos,
+            chosen_storage_name,
+            chosen_bucket
+        )
+
+        if all_parts:
+            await asyncio.to_thread(_increment_web_creator_stat, creator_uid, "totalVideos", creator_name, creator_photo, len(all_parts))
+        if all_photos:
+            await asyncio.to_thread(_increment_web_creator_stat, creator_uid, "totalPhotos", creator_name, creator_photo, len(all_photos))
+
+        await asyncio.to_thread(_patch_web_pending_doc, doc_id, {
+            "parts": [],
+            "photos": [],
+            "status": "approved",
+            "bundleId": b_id
+        })
+        await asyncio.to_thread(_delete_web_pending_doc, doc_id)
+
+        await event.answer(
+            f"✅ ১টি বান্ডেল হিসেবে ({len(all_parts)} Video, {len(all_photos)} Pic) লাইভ হয়েছে!",
+            alert=True
+        )
+        try:
+            await event.edit(
+                f"✅ **পুরো বান্ডেলটি ১টি বান্ডেল হিসেবে [{chosen_storage_name}] ওয়েবসাইটে লাইভ করা হয়েছে!**\n"
+                f"📦 **Bundle ID:** `{b_id}` • **Videos:** {len(all_parts)} • **Pics:** {len(all_photos)} • **Live ID:** `{live_id}`",
+                buttons=[[Button.inline(f"✅ লাইভ সম্পন্ন ({chosen_storage_name})", b"wmod:done")]]
+            )
+        except Exception:
+            pass
         return
 
     if action == "delall":
@@ -619,9 +886,6 @@ async def web_moderation_callback_handler(event):
     creator_photo = str(data.get("uploaderPhoto") or "").strip()
     vid_parts = list(data.get("parts") or [])
     pic_items = list(data.get("photos") or [])
-    thumb_poster_url = str(data.get("thumbnailUrl") or data.get("poster") or "icon-192.png").strip() or "icon-192.png"
-    gallery_poster_urls = [x.get("url") for x in pic_items if isinstance(x, dict) and x.get("url")]
-    published_live_refs = list(data.get("publishedLiveItems") or [])
 
     if effective_action in ("app", "rjp"):
         target = next(
@@ -639,47 +903,20 @@ async def web_moderation_callback_handler(event):
             await asyncio.to_thread(_patch_web_pending_doc, doc_id, {"parts": vid_parts})
             feedback = f"❌ {target.get('title')} ডিলিট হয়েছে!"
         else:
-            live_payload = {
-                "title": target.get("title") or data.get("title", "Untitled"),
-                "parentTitle": data.get("title", ""),
-                "description": data.get("description", ""),
-                "category": data.get("category", "General"),
-                "tags": data.get("tags") or [],
-                "width": int(target.get("width") or 0),
-                "height": int(target.get("height") or 0),
-                "aspectRatio": target.get("aspectRatio") or "auto",
-                "year": data.get("year", ""),
-                "poster": thumb_poster_url,
-                "thumbnailUrl": thumb_poster_url,
-                "photos": pic_items,
-                "galleryPosters": gallery_poster_urls,
-                "videoUrl": target.get("videoUrl", ""),
-                "storageKey": target.get("storageKey", ""),
-                "storageType": chosen_storage_name,
-                "storageBucket": chosen_bucket,
-                "mediaType": "video",
-                "parts": [target],
-                "views": 0,
-                "liveViews": 0,
-                "isPinned": False,
-                "isTrending": str(data.get("category", "")).lower() == "trending",
-                "uploaderUid": creator_uid,
-                "uploaderName": creator_name,
-                "uploaderEmail": data.get("uploaderEmail", ""),
-                "uploaderPhoto": creator_photo,
-            }
-            created_live_id = await asyncio.to_thread(_publish_live_video_item, live_payload)
-            if created_live_id:
-                published_live_refs.append({
-                    "id": created_live_id,
-                    "storageKey": target.get("storageKey", "")
-                })
-            await asyncio.to_thread(_increment_web_creator_stat, creator_uid, "totalVideos", creator_name, creator_photo)
+            _, b_id = await _publish_or_merge_into_single_bundle(
+                doc_id,
+                data,
+                [target],
+                [],
+                chosen_storage_name,
+                chosen_bucket
+            )
+            await asyncio.to_thread(_increment_web_creator_stat, creator_uid, "totalVideos", creator_name, creator_photo, 1)
             await asyncio.to_thread(_patch_web_pending_doc, doc_id, {
                 "parts": vid_parts,
-                "publishedLiveItems": published_live_refs
+                "bundleId": b_id
             })
-            feedback = f"✅ {target.get('title')} [{chosen_storage_name}] ওয়েবসাইটে লাইভ হয়েছে!"
+            feedback = f"✅ {target.get('title')} [{chosen_storage_name}] বান্ডেলে যুক্ত হয়ে লাইভ হয়েছে!"
 
     elif effective_action in ("api", "rji"):
         target = next(
@@ -697,48 +934,20 @@ async def web_moderation_callback_handler(event):
             await asyncio.to_thread(_patch_web_pending_doc, doc_id, {"photos": pic_items})
             feedback = f"❌ {target.get('title') or 'Pic'} ডিলিট হয়েছে!"
         else:
-            pic_url = target.get("url", "icon-192.png")
-            live_payload = {
-                "title": target.get("title") or data.get("title", "Untitled Pic"),
-                "parentTitle": data.get("title", ""),
-                "description": data.get("description", ""),
-                "category": data.get("category", "General"),
-                "tags": data.get("tags") or [],
-                "width": int(target.get("width") or 0),
-                "height": int(target.get("height") or 0),
-                "aspectRatio": target.get("aspectRatio") or "auto",
-                "year": data.get("year", ""),
-                "poster": thumb_poster_url if thumb_poster_url != "icon-192.png" else pic_url,
-                "thumbnailUrl": thumb_poster_url if thumb_poster_url != "icon-192.png" else pic_url,
-                "photos": [target],
-                "galleryPosters": [pic_url] if pic_url else [],
-                "videoUrl": pic_url,
-                "storageKey": target.get("storageKey", ""),
-                "storageType": chosen_storage_name,
-                "storageBucket": chosen_bucket,
-                "mediaType": "photo",
-                "parts": [],
-                "views": 0,
-                "liveViews": 0,
-                "isPinned": False,
-                "isTrending": str(data.get("category", "")).lower() == "trending",
-                "uploaderUid": creator_uid,
-                "uploaderName": creator_name,
-                "uploaderEmail": data.get("uploaderEmail", ""),
-                "uploaderPhoto": creator_photo,
-            }
-            created_live_id = await asyncio.to_thread(_publish_live_video_item, live_payload)
-            if created_live_id:
-                published_live_refs.append({
-                    "id": created_live_id,
-                    "storageKey": target.get("storageKey", "")
-                })
-            await asyncio.to_thread(_increment_web_creator_stat, creator_uid, "totalPhotos", creator_name, creator_photo)
+            _, b_id = await _publish_or_merge_into_single_bundle(
+                doc_id,
+                data,
+                [],
+                [target],
+                chosen_storage_name,
+                chosen_bucket
+            )
+            await asyncio.to_thread(_increment_web_creator_stat, creator_uid, "totalPhotos", creator_name, creator_photo, 1)
             await asyncio.to_thread(_patch_web_pending_doc, doc_id, {
                 "photos": pic_items,
-                "publishedLiveItems": published_live_refs
+                "bundleId": b_id
             })
-            feedback = f"✅ {target.get('title') or 'Pic'} [{chosen_storage_name}] ওয়েবসাইটে লাইভ হয়েছে!"
+            feedback = f"✅ {target.get('title') or 'Pic'} [{chosen_storage_name}] বান্ডেলে যুক্ত হয়ে লাইভ হয়েছে!"
     else:
         await event.answer("Unknown action", alert=True)
         return
@@ -747,7 +956,7 @@ async def web_moderation_callback_handler(event):
 
     try:
         if effective_action in ("app", "api"):
-            done_label = f"✅ লাইভ করা হয়েছে ({chosen_storage_name})"
+            done_label = f"✅ বান্ডেলে লাইভ ({chosen_storage_name})"
         else:
             done_label = "❌ ডিলিট করা হয়েছে"
         await event.edit(buttons=[[Button.inline(done_label, b"wmod:done")]])
