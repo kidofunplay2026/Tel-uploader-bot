@@ -779,6 +779,7 @@ async def web_moderation_callback_handler(event):
             await event.answer("বান্ডেলে কোনো ফাইল অবশিষ্ট নেই।", alert=True)
             return
 
+        bundle_title = str(data.get("title") or "Untitled Bundle").strip() or "Untitled Bundle"
         creator_uid = str(data.get("uploaderUid") or data.get("uploaderEmail") or "official_creator").strip()
         creator_name = str(data.get("uploaderName") or "Creator").strip()
         creator_photo = str(data.get("uploaderPhoto") or "").strip()
@@ -810,9 +811,20 @@ async def web_moderation_callback_handler(event):
             alert=True
         )
         try:
+            detailed_status_msg = (
+                f"🎉 **Congratulations! বান্ডেল সফলভাবে লাইভ হয়েছে!**\n\n"
+                f"⚠️ **Attention:** নিচের আপডেটগুলো ওয়েবসাইট ডাটাবেজে (Firestore) সংযুক্ত হয়েছে:\n"
+                f"• **Bundle Title:** {bundle_title}\n"
+                f"• **Creator:** {creator_name}\n"
+                f"• **Storage Selected:** {chosen_storage_name} (`{chosen_bucket}`)\n"
+                f"• **Bundle Structure:** ১টি Single Bundle (`isBundle: True`)\n"
+                f"• **Included Media:** 🎬 **{len(all_parts)}** Videos • 🖼️ **{len(all_photos)}** Pics\n"
+                f"• **Bundle ID:** `{b_id}`\n"
+                f"• **Live Doc ID:** `{live_id}`\n"
+                f"• **Pending Queue:** `pending_uploads` থেকে ক্লিয়ার করা হয়েছে"
+            )
             await event.edit(
-                f"✅ **পুরো বান্ডেলটি ১টি বান্ডেল হিসেবে [{chosen_storage_name}] ওয়েবসাইটে লাইভ করা হয়েছে!**\n"
-                f"📦 **Bundle ID:** `{b_id}` • **Videos:** {len(all_parts)} • **Pics:** {len(all_photos)} • **Live ID:** `{live_id}`",
+                detailed_status_msg,
                 buttons=[[Button.inline(f"✅ লাইভ সম্পন্ন ({chosen_storage_name})", b"wmod:done")]]
             )
         except Exception:
