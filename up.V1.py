@@ -656,6 +656,72 @@ async def _publish_or_merge_into_single_bundle(
     return created_id, bundle_id
 
 
+def _download_remote_video_to_temp(v_url: str, temp_path: str):
+    req = urllib.request.Request(v_url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=45) as resp, open(temp_path, "wb") as out:
+        while True:
+            chunk = resp.read(256 * 1024)
+            if not chunk:
+                break
+            out.write(chunk)
+
+
+async def _send_video_part_to_channel(v_url: str, caption: str, btns):
+    clean_url = str(v_url or "").strip()
+    if not clean_url:
+        return
+
+    if clean_url.lower().startswith("blob:"):
+        await bot.send_message(
+            WEB_MOD_CHANNEL_ID,
+            f"{caption}\n⚠️ **ভিডিওটি ব্রাউজার `blob:` লিংকে আছে, সরাসরি ডাউনলোড করা যাচ্ছে না:**\n`{clean_url}`",
+            buttons=btns
+        )
+        return
+
+    parsed = urllib.parse.urlparse(clean_url)
+    ext = os.path.splitext(parsed.path)[1].lower()
+    if ext not in (".mp4", ".mkv", ".webm", ".mov", ".avi"):
+        ext = ".mp4"
+    temp_vid_path = f"temp_mod_vid_{uuid.uuid4().hex[:10]}{ext}"
+
+    try:
+        await asyncio.to_thread(_download_remote_video_to_temp, clean_url, temp_vid_path)
+        if os.path.exists(temp_vid_path) and os.path.getsize(temp_vid_path) > 0:
+            await bot.send_file(
+                WEB_MOD_CHANNEL_ID,
+                temp_vid_path,
+                caption=caption,
+                buttons=btns,
+                supports_streaming=True
+            )
+            return
+    except Exception as e:
+        print(f"[WebMod] video download/send_file error ({clean_url}): {e}")
+    finally:
+        if os.path.exists(temp_vid_path):
+            try:
+                os.remove(temp_vid_path)
+            except Exception:
+                pass
+
+    try:
+        await bot.send_file(
+            WEB_MOD_CHANNEL_ID,
+            clean_url,
+            caption=caption,
+            buttons=btns,
+            supports_streaming=True
+        )
+    except Exception as e2:
+        print(f"[WebMod] direct URL send_file fallback error ({clean_url}): {e2}")
+        await bot.send_message(
+            WEB_MOD_CHANNEL_ID,
+            f"{caption}\n⚠️ সরাসরি ভিডিও প্লেয়ারে লোড হয়নি (`{e2}`):\n`{clean_url}`",
+            buttons=btns
+        )
+
+
 async def _send_pending_to_channel(doc_id, data):
     title = data.get("title", "Untitled")
     creator = data.get("uploaderName", "Creator")
@@ -693,11 +759,7 @@ async def _send_pending_to_channel(doc_id, data):
         p_title = str(p.get("title") or f"Part {p.get('partNumber', idx + 1)}")
         btns = _build_item_default_buttons("v", short_doc, pid)
         caption = f"🎬 **{p_title}** ({title})"
-        try:
-            await bot.send_file(WEB_MOD_CHANNEL_ID, v_url, caption=caption, buttons=btns)
-        except Exception as e:
-            print(f"[WebMod] send_file video error: {e}")
-            await bot.send_message(WEB_MOD_CHANNEL_ID, f"{caption}\n`{v_url}`", buttons=btns)
+        await _send_video_part_to_channel(v_url, caption, btns)
 
     for idx, pic in enumerate(data.get("photos") or []):
         pic_url = pic.get("url")
